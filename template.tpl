@@ -736,8 +736,6 @@ var formatCategories = function (item) {
   for (var i = 0; i < categoryLevels.length; i++) {
     var key = categoryLevels[i];
     if (item[key]) {
-      // makeString guards against non-string categories (e.g. numeric IDs),
-      // which would otherwise throw on trim() and fail the whole event.
       var value = makeString(item[key]).trim();
       if (value !== "") {
         categories.push(value);
@@ -761,7 +759,7 @@ function toProductNumber(value, isInteger) {
     return undefined;
   }
 
-  const parsed = isInteger ? makeInteger(value) : makeNumber(value);
+  const parsed = makeNumber(value);
   const parsedString = makeString(parsed);
   if (
     getType(parsed) !== "number" ||
@@ -772,7 +770,7 @@ function toProductNumber(value, isInteger) {
     return undefined;
   }
 
-  return parsed;
+  return isInteger ? makeInteger(parsed) : parsed;
 }
 
 function sanitizeProducts(products) {
