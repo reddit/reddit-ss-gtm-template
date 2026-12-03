@@ -2694,12 +2694,12 @@ scenarios:
       assertApi('gtmOnSuccess').wasCalled();
       assertApi('gtmOnFailure').wasNotCalled();
     });
-- name: Given malformed event ecommerce_items, omit products and keep event item_count
+- name: Given event ecommerce_items that is not a JSON array, omit products and keep event item_count
   code: |-
     const testData = {};
 
     mock('getAllEventData', () => {
-      return { item_count: 5, ecommerce_items: 'not json' };
+      return { item_count: 5, ecommerce_items: '{"item_id":"1"}' };
     });
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
