@@ -736,7 +736,7 @@ var formatCategories = function (item) {
   for (var i = 0; i < categoryLevels.length; i++) {
     var key = categoryLevels[i];
     if (item[key]) {
-      var value = item[key].trim();
+      var value = makeString(item[key]).trim();
       if (value !== "") {
         categories.push(value);
       }
@@ -752,6 +752,26 @@ function isBlankProductNumericValue(value) {
     value === null ||
     (getType(value) === "string" && value.trim() === "")
   );
+}
+
+function toProductNumber(value, isInteger) {
+  if (isBlankProductNumericValue(value)) {
+    return undefined;
+  }
+
+  const parsed = makeNumber(value);
+  const parsedString = makeString(parsed);
+  if (
+    getType(parsed) !== "number" ||
+    parsedString === "NaN" ||
+    parsedString === "Infinity" ||
+    parsedString === "-Infinity" ||
+    parsed < 0
+  ) {
+    return undefined;
+  }
+
+  return isInteger ? makeInteger(parsed) : parsed;
 }
 
 function sanitizeProducts(products) {
@@ -779,7 +799,9 @@ function sanitizeProducts(products) {
       }
       product[key] = value;
     }
-    sanitizedProducts.push(product);
+    if (Object.keys(product).length > 0) {
+      sanitizedProducts.push(product);
+    }
   }
 
   return sanitizedProducts;
@@ -797,30 +819,32 @@ function processEcommerceItems(items) {
   let processedItemCount = 0;
 
   for (const item of items) {
-    if (!item) return;
+    if (!item || getType(item) !== "object") continue;
 
     let product = {};
     if (item.item_id) product.id = makeString(item.item_id);
     if (item.item_name) product.name = makeString(item.item_name);
     let itemCategory = formatCategories(item);
     if (itemCategory) product.category = makeString(itemCategory);
-    if (!isBlankProductNumericValue(item.quantity)) {
-      product.quantity = makeString(item.quantity);
-    }
-    const rawItemPrice = !isBlankProductNumericValue(item.price)
-      ? item.price
-      : item.itemPrice;
-    if (!isBlankProductNumericValue(rawItemPrice)) {
-      product.itemPrice = makeString(rawItemPrice);
+
+    const quantity = toProductNumber(item.quantity, true);
+    if (quantity !== undefined) {
+      product.quantity = quantity;
     }
 
-    processedItems.push(product);
-    let parsedQuantity = !isBlankProductNumericValue(item.quantity)
-      ? makeInteger(item.quantity)
-      : undefined;
-    let itemQuantity =
-      parsedQuantity !== undefined && parsedQuantity !== null ? parsedQuantity : 1;
-    processedItemCount += itemQuantity;
+    let itemPrice = toProductNumber(item.price, false);
+    if (itemPrice === undefined) {
+      itemPrice = toProductNumber(item.itemPrice, false);
+    }
+    if (itemPrice !== undefined) {
+      product.itemPrice = itemPrice;
+    }
+
+    if (Object.keys(product).length > 0) {
+      processedItems.push(product);
+    }
+
+    processedItemCount += quantity !== undefined ? quantity : 1;
   }
 
   return {
@@ -829,12 +853,34 @@ function processEcommerceItems(items) {
   };
 }
 
+function parseItemsArray(items, label) {
+  if (items === undefined || items === null) {
+    return null;
+  }
+
+  if (getType(items) === "array") {
+    return items;
+  }
+
+  if (getType(items) === "string") {
+    const parsedItems = JSON.parse(items);
+    if (getType(parsedItems) === "array") {
+      return parsedItems;
+    }
+  }
+
+  logToConsole(label + " is not a valid JSON array. Products will be omitted.");
+  return null;
+}
+
 function processProductData(config, eventData) {
   let finalProducts;
   let finalItemCount;
 
   // Determine the item count with priority: UI > Web Manual
-  finalItemCount = config.itemCount || eventData.item_count;
+  finalItemCount = !isBlankProductNumericValue(config.itemCount)
+    ? config.itemCount
+    : eventData.item_count;
 
   // Prioritize manually configured products from config (UI)
   if (
@@ -852,10 +898,17 @@ function processProductData(config, eventData) {
     finalProducts = sanitizeProducts(finalProducts);
   } else if (eventData.ecommerce_items) {
     // Fallback to handle ecommerce items from web container
-    const ecommerceItems = JSON.parse(eventData.ecommerce_items);
-    const ecommerceResult = processEcommerceItems(ecommerceItems);
-    finalProducts = ecommerceResult.products;
-    finalItemCount = ecommerceResult.itemCount;
+    const ecommerceItems = parseItemsArray(
+      eventData.ecommerce_items,
+      "Ecommerce items"
+    );
+    if (ecommerceItems) {
+      const ecommerceResult = processEcommerceItems(ecommerceItems);
+      finalProducts = ecommerceResult.products;
+      if (isBlankProductNumericValue(config.itemCount)) {
+        finalItemCount = ecommerceResult.itemCount;
+      }
+    }
   } else if (eventData.product_data) {
     // Fallback to handle raw product data from web container
     if (getType(eventData.product_data) === "string") {
@@ -875,6 +928,17 @@ function processProductData(config, eventData) {
         "Product data is not in expected format. Products will be omitted."
       );
       finalProducts = null;
+    }
+  } else {
+    const ga4Items = parseItemsArray(eventData.items, "GA4 items");
+    if (ga4Items) {
+      const ga4Result = processEcommerceItems(ga4Items);
+      if (ga4Result.products && ga4Result.products.length > 0) {
+        finalProducts = ga4Result.products;
+        if (isBlankProductNumericValue(config.itemCount)) {
+          finalItemCount = ga4Result.itemCount;
+        }
+      }
     }
   }
 
@@ -1696,7 +1760,7 @@ scenarios:
     });
 
     runCode(testData);
-- name: Given event ecommerce_items, verify products override tag itemCount
+- name: Given tag itemCount and event ecommerce_items, verify tag itemCount is kept
   code: |-
     const testData = {
       itemCount: 1
@@ -1727,7 +1791,7 @@ scenarios:
     });
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
-      assertThat(JSON.parse(requestBody).data.events[0].metadata.item_count).isEqualTo(2);
+      assertThat(JSON.parse(requestBody).data.events[0].metadata.item_count).isEqualTo(1);
     });
 
     runCode(testData);
@@ -2329,8 +2393,8 @@ scenarios:
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
       const metadata = JSON.parse(requestBody).data.events[0].metadata;
-      assertThat(metadata.products[0].quantity).isEqualTo('2');
-      assertThat(metadata.products[1].quantity).isEqualTo('3');
+      assertThat(metadata.products[0].quantity).isEqualTo(2);
+      assertThat(metadata.products[1].quantity).isEqualTo(3);
       assertThat(metadata.item_count).isEqualTo(5);
     });
 
@@ -2346,12 +2410,12 @@ scenarios:
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
       const metadata = JSON.parse(requestBody).data.events[0].metadata;
-      assertThat(metadata.products[0].itemPrice).isEqualTo('12.5');
-      assertThat(metadata.products[1].itemPrice).isEqualTo('7');
+      assertThat(metadata.products[0].itemPrice).isEqualTo(12.5);
+      assertThat(metadata.products[1].itemPrice).isEqualTo(7);
     });
 
     runCode(testData);
-- name: Given ecommerce items with string quantity and itemPrice, verify product fields
+- name: Given ecommerce items with string quantity and itemPrice, convert product fields to numbers
   code: |-
     const testData = {};
     const items = [{ item_id: '1', quantity: '2', itemPrice: '12.50' }];
@@ -2362,8 +2426,8 @@ scenarios:
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
       const metadata = JSON.parse(requestBody).data.events[0].metadata;
-      assertThat(metadata.products[0].quantity).isEqualTo('2');
-      assertThat(metadata.products[0].itemPrice).isEqualTo('12.50');
+      assertThat(metadata.products[0].quantity).isEqualTo(2);
+      assertThat(metadata.products[0].itemPrice).isEqualTo(12.5);
       assertThat(metadata.item_count).isEqualTo(2);
     });
 
@@ -2470,10 +2534,10 @@ scenarios:
 
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
       const metadata = JSON.parse(requestBody).data.events[0].metadata;
-      assertThat(metadata.products[0].itemPrice).isEqualTo('4.99');
-      assertThat(metadata.products[0].quantity).isEqualTo('1');
-      assertThat(metadata.products[1].itemPrice).isEqualTo('0');
-      assertThat(metadata.products[1].quantity).isEqualTo('0');
+      assertThat(metadata.products[0].itemPrice).isEqualTo(4.99);
+      assertThat(metadata.products[0].quantity).isEqualTo(1);
+      assertThat(metadata.products[1].itemPrice).isEqualTo(0);
+      assertThat(metadata.products[1].quantity).isEqualTo(0);
       assertThat(metadata.item_count).isEqualTo(1);
     });
 
@@ -2493,7 +2557,7 @@ scenarios:
     verifyCAPI(function(requestUrl, requestOptions, requestBody) {
       const metadata = JSON.parse(requestBody).data.events[0].metadata;
       assertThat(metadata.products[0]).isEqualTo({ id: '1' });
-      assertThat(metadata.products[1]).isEqualTo({ id: '2', itemPrice: '12.5' });
+      assertThat(metadata.products[1]).isEqualTo({ id: '2', itemPrice: 12.5 });
       assertThat(metadata.item_count).isEqualTo(2);
     });
 
@@ -2536,6 +2600,194 @@ scenarios:
         { id: '1', name: 'Product', category: 'Cars' },
         { id: '2', itemPrice: '12.50' }
       ]);
+    });
+
+    runCode(testData);
+- name: Given event GA4 items array, verify products and derived item_count override event item_count
+  code: |-
+    const testData = {};
+    const items = [
+      { item_id: 'SKU_1', item_name: 'T-Shirt', item_category: 'Apparel', item_category2: 'Mens', price: 19.99, quantity: 2 },
+      { item_id: 'SKU_2', item_name: 'Mug', price: 9.99 }
+    ];
+
+    mock('getAllEventData', () => {
+      return { item_count: 1, items: items };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([
+        { id: 'SKU_1', name: 'T-Shirt', category: 'Apparel > Mens', quantity: 2, itemPrice: 19.99 },
+        { id: 'SKU_2', name: 'Mug', itemPrice: 9.99 }
+      ]);
+      assertThat(metadata.item_count).isEqualTo(3);
+    });
+
+    runCode(testData);
+- name: Given event GA4 items JSON string, verify metadata products
+  code: |-
+    const testData = {};
+
+    mock('getAllEventData', () => {
+      return { items: JSON.stringify([{ item_id: 'SKU_1', price: '4.99', quantity: '1' }]) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: 'SKU_1', quantity: 1, itemPrice: 4.99 }]);
+      assertThat(metadata.item_count).isEqualTo(1);
+    });
+
+    runCode(testData);
+- name: Given both event ecommerce_items and GA4 items, verify ecommerce_items takes precedence
+  code: |-
+    const testData = {};
+
+    mock('getAllEventData', () => {
+      return {
+        ecommerce_items: JSON.stringify([{ item_id: 'from_ecommerce_items', quantity: 1 }]),
+        items: [{ item_id: 'from_items', quantity: 5 }]
+      };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: 'from_ecommerce_items', quantity: 1 }]);
+      assertThat(metadata.item_count).isEqualTo(1);
+    });
+
+    runCode(testData);
+- name: Given tag itemCount and event GA4 items, verify tag itemCount is kept
+  code: |-
+    const testData = { itemCount: '7' };
+
+    mock('getAllEventData', () => {
+      return { items: [{ item_id: 'SKU_1', quantity: 2 }] };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: 'SKU_1', quantity: 2 }]);
+      assertThat(metadata.item_count).isEqualTo(7);
+    });
+
+    runCode(testData);
+- name: Given ecommerce_items with invalid entries, skip them and keep valid products
+  code: |-
+    const testData = {};
+    const items = [null, { item_id: '1', quantity: 2 }, 'bad', 5, { item_id: '2' }];
+
+    mock('getAllEventData', () => {
+      return { ecommerce_items: JSON.stringify(items) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: '1', quantity: 2 }, { id: '2' }]);
+      assertThat(metadata.item_count).isEqualTo(3);
+    });
+
+    runCode(testData);
+
+    callLater(() => {
+      assertApi('gtmOnSuccess').wasCalled();
+      assertApi('gtmOnFailure').wasNotCalled();
+    });
+- name: Given event ecommerce_items that is not a JSON array, omit products and keep event item_count
+  code: |-
+    const testData = {};
+
+    mock('getAllEventData', () => {
+      return { item_count: 5, ecommerce_items: '{"item_id":"1"}' };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isUndefined();
+      assertThat(metadata.item_count).isEqualTo(5);
+    });
+
+    runCode(testData);
+- name: Given ecommerce items with no mappable fields, omit empty products but keep item_count
+  code: |-
+    const testData = {};
+    const items = [{ item_brand: 'Brand', item_variant: 'red' }, { item_id: '1', quantity: 2 }];
+
+    mock('getAllEventData', () => {
+      return { ecommerce_items: JSON.stringify(items) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: '1', quantity: 2 }]);
+      assertThat(metadata.item_count).isEqualTo(3);
+    });
+
+    runCode(testData);
+- name: Given ecommerce items with non-numeric or negative price and quantity, omit fields and default item_count
+  code: |-
+    const testData = {};
+    const items = [
+      { item_id: '1', price: 'abc', quantity: 'two' },
+      { item_id: '2', price: 'free', itemPrice: 3.5 },
+      { item_id: '3', price: -5, quantity: -2 }
+    ];
+
+    mock('getAllEventData', () => {
+      return { ecommerce_items: JSON.stringify(items) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: '1' }, { id: '2', itemPrice: 3.5 }, { id: '3' }]);
+      assertThat(metadata.item_count).isEqualTo(3);
+    });
+
+    runCode(testData);
+- name: Given ecommerce items with a numeric item_category, verify category is mapped
+  code: |-
+    const testData = {};
+    const items = [{ item_id: '1', item_category: 123, item_category2: 'Sub' }];
+
+    mock('getAllEventData', () => {
+      return { ecommerce_items: JSON.stringify(items) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const metadata = JSON.parse(requestBody).data.events[0].metadata;
+      assertThat(metadata.products).isEqualTo([{ id: '1', category: '123 > Sub' }]);
+    });
+
+    runCode(testData);
+- name: Given tag itemCount of zero, verify zero overrides event item_count
+  code: |-
+    const testData = { itemCount: 0 };
+
+    mock('getAllEventData', () => {
+      return { item_count: 3 };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      assertThat(JSON.parse(requestBody).data.events[0].metadata.item_count).isEqualTo(0);
+    });
+
+    runCode(testData);
+- name: Given product_data with a product that is empty after sanitizing, omit it from the request
+  code: |-
+    const jsonProducts = [
+      { itemPrice: '', quantity: '  ' },
+      { id: '1', quantity: '2' }
+    ];
+    const testData = {};
+
+    mock('getAllEventData', () => {
+      return { product_data: JSON.stringify(jsonProducts) };
+    });
+
+    verifyCAPI(function(requestUrl, requestOptions, requestBody) {
+      const products = JSON.parse(requestBody).data.events[0].metadata.products;
+      assertThat(products).isEqualTo([{ id: '1', quantity: '2' }]);
     });
 
     runCode(testData);
